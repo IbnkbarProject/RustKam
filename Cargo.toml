@@ -21,7 +21,7 @@ global-hotkey = "0.10.0"
 # TikTok login: the DevTools protocol connection to the Edge window (ws:// only).
 tungstenite = "0.30"
 # Already used by windows-capture; named here to drive its capture on a thread of our own.
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 raw-window-handle = "0.6.2"
 schannel = "0.1"
 tray-icon = { version = "0.28.0", default-features = false }
