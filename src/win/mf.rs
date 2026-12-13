@@ -246,11 +246,18 @@ pub fn list_gpu_adapters() -> Vec<(u64, String)> {
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
             let Ok(desc) = adapter.GetDesc1() else { continue };
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            // On headless VMs (including GitHub runners) and some RDP sessions, Microsoft Basic
+            // Render Driver (WARP, 0x1414:0x008C) can be exposed without DXGI_ADAPTER_FLAG_SOFTWARE.
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C)
+            {
                 continue;
             }
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_owned();
+            if name.is_empty() || name.contains("Microsoft Basic Render") {
+                continue;
+            }
             let luid = luid_to_u64(desc.AdapterLuid);
             if !adapters.iter().any(|(l, _)| *l == luid) {
                 adapters.push((luid, name));
