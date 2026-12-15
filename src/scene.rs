@@ -162,6 +162,8 @@ pub enum LayerKind {
     Text(TextItem),
     /// A web page (an alert or widget), drawn by a headless browser with its background clear.
     Browser(BrowserItem),
+    /// A phone's screen, from Phone Mirroring's receiver (Android or iPhone).
+    PhoneMirror(PhoneMirrorItem),
 }
 
 impl LayerKind {
@@ -192,8 +194,59 @@ impl LayerKind {
             Self::Image(_) => tr!("Imagen", "Image"),
             Self::Text(_) => tr!("Texto", "Text"),
             Self::Browser(_) => tr!("Navegador", "Browser"),
+            Self::PhoneMirror(_) => tr!("Duplicación del teléfono", "Phone Mirroring"),
         }
     }
+}
+
+/// A phone's screen mirrored into the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneMirrorItem {
+    pub fit: Fit,
+    /// When the phone turns (portrait to landscape and back) the box turns with it, keeping its
+    /// centre and its long side (`refit_for_picture`).
+    pub follow_rotation: bool,
+}
+
+impl Default for PhoneMirrorItem {
+    fn default() -> Self {
+        Self { fit: Fit::Contain, follow_rotation: true }
+    }
+}
+
+/// A box for a phone's screen on a `canvas`: a portrait phone's shape, 80 % of the canvas high
+/// (and no wider than it), at the right of a landscape canvas or centred on a vertical one.
+pub fn phone_box(canvas: (u32, u32), picture: (u32, u32)) -> Transform {
+    let base = if canvas.0 >= canvas.1 { Transform::at(0.55, 0.1, 0.4, 0.8) } else { Transform::at(0.1, 0.1, 0.8, 0.8) };
+    let (pw, ph) = (picture.0.max(1) as f32, picture.1.max(1) as f32);
+    let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+    let long = 0.8 * ch;
+    let (mut w, mut h) = if ph >= pw { (long * pw / ph, long) } else { (long, long * ph / pw) };
+    let k = (0.9 * cw / w).min(1.0);
+    (w, h) = (w * k, h * k);
+    let r = base.rect(canvas);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let x = (cx - w / 2.0).clamp(0.0, (cw - w).max(0.0));
+    let y = (cy - h / 2.0).clamp(0.0, (ch - h).max(0.0));
+    Transform { x: x / cw, y: y / ch, w: w / cw, h: h / ch, ..Transform::default() }.clamped()
+}
+
+/// The box `t` turned for a phone picture that changed orientation: the picture's shape, the
+/// same centre and long side (smaller if it no longer fits the canvas), kept on the canvas. The
+/// crop and opacity stay.
+pub fn refit_for_picture(t: Transform, canvas: (u32, u32), picture: (u32, u32)) -> Transform {
+    let (cw, ch) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+    let (pw, ph) = (picture.0.max(1) as f32, picture.1.max(1) as f32);
+    let r = t.rect(canvas);
+    let long = r.w.max(r.h);
+    let (mut w, mut h) = if ph >= pw { (long * pw / ph, long) } else { (long, long * ph / pw) };
+    let k = (cw / w).min(ch / h).min(1.0);
+    (w, h) = (w * k, h * k);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let x = (cx - w / 2.0).clamp(0.0, (cw - w).max(0.0));
+    let y = (cy - h / 2.0).clamp(0.0, (ch - h).max(0.0));
+    Transform { x: x / cw, y: y / ch, w: w / cw, h: h / ch, ..t }.clamped()
 }
 
 /// How a picture fills the box it is given.
@@ -950,6 +1003,11 @@ impl Scene {
                     Some(b) => DrawLayer { content: Content::Bitmap(b), frame: Frame::Box { rect: t, fit: Fit::Stretch, upscale: true }, opaque: false, ..base },
                     None => continue,
                 },
+                LayerKind::PhoneMirror(p) => match bitmap(item) {
+                    // The phone's last picture; a phone mirroring a dark screen is still opaque.
+                    Some(b) => DrawLayer { content: Content::Bitmap(b), frame: Frame::Box { rect: t, fit: p.fit, upscale: true }, ..base },
+                    None => continue,
+                },
                 LayerKind::Text(_) => match bitmap(item) {
                     // Made at the canvas' scale already: drawn pixel for pixel.
                     Some(b) => DrawLayer { content: Content::Bitmap(b), frame: Frame::At { x: t.x, y: t.y }, crop: Crop::default(), opaque: false, ..base },
@@ -1253,6 +1311,13 @@ mod tests {
         (chosen.font_family, chosen.italic) = ("Bebas Neue".into(), true);
         let back: TextItem = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
         assert_eq!(back, chosen);
+        // A phone layer, as saved, and with its options left out.
+        let item = r#"{"id":4,"name":"Phone","visible":true,"locked":false,"transform":{"x":0.6,"w":0.3},"kind":{"PhoneMirror":{}}}"#;
+        let item: SceneItem = serde_json::from_str(item).unwrap();
+        assert_eq!(item.kind, LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Contain, follow_rotation: true }));
+        let phone = LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Fill, follow_rotation: false });
+        let back: LayerKind = serde_json::from_str(&serde_json::to_string(&phone).unwrap()).unwrap();
+        assert_eq!(back, phone);
         // In a whole scene item, as settings.json holds it.
         let item = r#"{"id":3,"name":"Score","visible":true,"locked":false,"transform":{},"kind":{"Text":{"source":{"Static":"1-0"}}}}"#;
         let item: SceneItem = serde_json::from_str(item).unwrap();
@@ -1648,5 +1713,43 @@ mod tests {
         assert_eq!(motion::low_size((1366, 768)), (136, 76));
         assert_eq!(motion::low_size((160, 90)), (32, 32), "at least 32");
         assert_eq!(motion::low_size((20, 10)), (20, 10), "never bigger than the source");
+    }
+
+    /// A phone's layer starts in a portrait phone's shape, turns with the phone (centre and long
+    /// side kept, on the canvas), and is drawn with the phone's last picture, or left out without one.
+    #[test]
+    fn a_phone_layer_turns_with_the_phone() {
+        let canvas = (1920, 1080);
+        let start = phone_box(canvas, (1080, 1920));
+        let r = start.rect(canvas);
+        assert!((r.h / r.w - 1920.0 / 1080.0).abs() < 0.01 && (r.h - 0.8 * 1080.0).abs() < 1.0, "{r:?}");
+        assert!(r.x >= 0.0 && r.x + r.w <= 1920.0 + 0.5, "on the canvas");
+        let vertical = phone_box((1080, 1920), (1080, 1920)).rect((1080, 1920));
+        assert!(vertical.w <= 0.9 * 1080.0 + 0.5 && ((vertical.x + vertical.w / 2.0) - 540.0).abs() < 1.0, "centred on a vertical canvas: {vertical:?}");
+
+        let half = Transform { opacity: 0.5, crop: Crop { left: 0.1, ..Crop::default() }, ..start };
+        let turned = refit_for_picture(half, canvas, (1920, 1080));
+        let t = turned.rect(canvas);
+        assert!((t.w / t.h - 16.0 / 9.0).abs() < 0.01, "{t:?}");
+        assert!((t.w - r.h).abs() < 1.0, "the long side kept: {} vs {}", t.w, r.h);
+        assert!(t.x >= -0.5 && t.x + t.w <= 1920.5 && t.y >= -0.5 && t.y + t.h <= 1080.5, "kept on the canvas: {t:?}");
+        assert_eq!((turned.opacity, turned.crop), (0.5, half.crop), "crop and opacity stay");
+        let back = refit_for_picture(turned, canvas, (1080, 1920)).rect(canvas);
+        assert!((back.h / back.w - 1920.0 / 1080.0).abs() < 0.01 && (back.h - t.w).abs() < 1.0, "and back: {back:?}");
+        // A box too big for the turned picture shrinks to fit the canvas.
+        let tall = refit_for_picture(Transform::at(0.0, 0.0, 1.0, 1.0), (1080, 1920), (1920, 1080)).rect((1080, 1920));
+        assert!(tall.w <= 1080.5 && (tall.w / tall.h - 16.0 / 9.0).abs() < 0.01, "{tall:?}");
+
+        let mut scene = Scene::default();
+        let mut ids = IdSource(0);
+        let id = scene.add(&mut ids, LayerKind::PhoneMirror(PhoneMirrorItem::default()), start);
+        assert_eq!(scene.find(id).unwrap().name, LayerKind::PhoneMirror(PhoneMirrorItem::default()).label());
+        assert!(scene.composition(canvas, |_| None).layers.is_empty(), "no picture yet: left out");
+        let picture = Arc::new(Bitmap::new(2, 4, vec![255; 32]));
+        let drawn = scene.composition(canvas, |_| Some(picture.clone()));
+        let layer = &drawn.layers[0];
+        assert_eq!((layer.item, layer.opaque), (id, true));
+        assert!(matches!(&layer.content, Content::Bitmap(b) if Arc::ptr_eq(b, &picture)));
+        assert!(matches!(layer.frame, Frame::Box { fit: Fit::Contain, .. }));
     }
 }

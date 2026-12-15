@@ -13,7 +13,7 @@ use crate::audio::{CHANNELS, Device, InputKind, InputShared, MonitorFeed, SAMPLE
 fn direction(kind: InputKind) -> Direction {
     match kind {
         // Loopback capture opens the render (output) endpoint.
-        InputKind::System | InputKind::SystemExcept(_) | InputKind::Application(_) => Direction::Render,
+        InputKind::System | InputKind::SystemExcept(_) | InputKind::Application(_) | InputKind::Phone => Direction::Render,
         InputKind::Microphone => Direction::Capture,
     }
 }

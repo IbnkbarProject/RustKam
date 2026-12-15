@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::media::{Packet, TICKS_PER_SECOND};
 
-const RTMP_VERSION: u8 = 3;
-const HANDSHAKE_SIZE: usize = 1536;
+pub(crate) const RTMP_VERSION: u8 = 3;
+pub(crate) const HANDSHAKE_SIZE: usize = 1536;
 const DEFAULT_CHUNK_SIZE: usize = 128;
 const OUT_CHUNK_SIZE: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,22 +23,25 @@ const QUEUE_CAPACITY: usize = 180;
 /// How often a live stream looks at what the server sent (pings, acknowledgements, onStatus).
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// The most a single RTMP message from the server may be; more is a broken or hostile peer.
-const MAX_IN_MESSAGE: u32 = 4 * 1024 * 1024;
+pub(crate) const MAX_IN_MESSAGE: u32 = 4 * 1024 * 1024;
 /// While frames are being dropped, a keyframe is asked for at most this often, and only once the
 /// queue has drained to half: asking at every dropped frame made a storm of IDR frames, each
 /// bigger than the frames it replaced, which kept the queue full.
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(2);
 
-const MSG_SET_CHUNK_SIZE: u8 = 1;
+pub(crate) const MSG_SET_CHUNK_SIZE: u8 = 1;
 const MSG_ABORT: u8 = 2;
-const MSG_ACK: u8 = 3;
-const MSG_USER_CONTROL: u8 = 4;
-const MSG_WINDOW_ACK_SIZE: u8 = 5;
-const MSG_SET_PEER_BW: u8 = 6;
-const MSG_AUDIO: u8 = 8;
-const MSG_VIDEO: u8 = 9;
-const MSG_DATA_AMF0: u8 = 18;
-const MSG_CMD_AMF0: u8 = 20;
+pub(crate) const MSG_ACK: u8 = 3;
+pub(crate) const MSG_USER_CONTROL: u8 = 4;
+pub(crate) const MSG_WINDOW_ACK_SIZE: u8 = 5;
+pub(crate) const MSG_SET_PEER_BW: u8 = 6;
+pub(crate) const MSG_AUDIO: u8 = 8;
+pub(crate) const MSG_VIDEO: u8 = 9;
+/// AMF3 data and commands: an AMF0 body after one leading byte (sent by some mobile encoders).
+pub(crate) const MSG_DATA_AMF3: u8 = 15;
+pub(crate) const MSG_CMD_AMF3: u8 = 17;
+pub(crate) const MSG_DATA_AMF0: u8 = 18;
+pub(crate) const MSG_CMD_AMF0: u8 = 20;
 
 const CSID_CONTROL: u32 = 2;
 const CSID_COMMAND: u32 = 3;
@@ -941,28 +944,47 @@ struct InChunkState {
     buf: Vec<u8>,
 }
 
-struct RtmpMessage {
-    msg_type_id: u8,
-    payload: Vec<u8>,
+pub(crate) struct RtmpMessage {
+    pub msg_type_id: u8,
+    /// The message's timestamp, in milliseconds (wrapping at 32 bits).
+    pub timestamp: u32,
+    pub msg_stream_id: u32,
+    pub payload: Vec<u8>,
+}
+
+/// What a `ChunkReader` refuses from its peer, beyond the 4 MB a message may be.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChunkLimits {
+    /// A larger Set Chunk Size is an error rather than clamped.
+    pub max_chunk_size: usize,
+    /// Chunk streams in use at once.
+    pub max_chunk_streams: usize,
 }
 
 /// Incremental RTMP chunk-stream parser: bytes go in as they arrive, whole messages come out. A
 /// chunk is taken only once all of its bytes are there, so a read that stopped partway (a poll,
 /// a timeout) never leaves the per-chunk-stream state half-updated.
-struct ChunkReader {
+pub(crate) struct ChunkReader {
     buf: Vec<u8>,
     /// Where the next chunk starts in `buf`.
     pos: usize,
     chunk_size: usize,
     chunks: HashMap<u32, InChunkState>,
+    /// A server's limits on what a publisher may send; `None` for the client.
+    limits: Option<ChunkLimits>,
 }
 
 impl ChunkReader {
-    fn new() -> Self {
-        Self { buf: Vec::new(), pos: 0, chunk_size: DEFAULT_CHUNK_SIZE, chunks: HashMap::new() }
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new(), pos: 0, chunk_size: DEFAULT_CHUNK_SIZE, chunks: HashMap::new(), limits: None }
     }
 
-    fn feed(&mut self, data: &[u8]) {
+    /// A reader that refuses what goes past `limits` (for a server reading a publisher).
+    pub(crate) fn strict(limits: ChunkLimits) -> Self {
+        Self { limits: Some(limits), ..Self::new() }
+    }
+
+    pub(crate) fn feed(&mut self, data: &[u8]) {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
@@ -975,12 +997,17 @@ impl ChunkReader {
 
     /// The next whole message, `None` until all of it has arrived. Set Chunk Size and Abort are
     /// applied here, as the chunks after them depend on them.
-    fn next_message(&mut self) -> Result<Option<RtmpMessage>, String> {
+    pub(crate) fn next_message(&mut self) -> Result<Option<RtmpMessage>, String> {
         while let Some(done) = self.next_chunk()? {
             let Some(msg) = done else { continue };
             match msg.msg_type_id {
                 MSG_SET_CHUNK_SIZE if msg.payload.len() >= 4 => {
                     let size = u32::from_be_bytes([msg.payload[0] & 0x7F, msg.payload[1], msg.payload[2], msg.payload[3]]) as usize;
+                    if let Some(limits) = self.limits
+                        && !(1..=limits.max_chunk_size).contains(&size)
+                    {
+                        return Err(format!("RTMP chunk size {size} is outside 1 to {} bytes.", limits.max_chunk_size));
+                    }
                     self.chunk_size = size.clamp(1, MAX_IN_MESSAGE as usize);
                 }
                 MSG_ABORT if msg.payload.len() >= 4 => {
@@ -1040,6 +1067,12 @@ impl ChunkReader {
         if data.len() < at + take {
             return Ok(None);
         }
+        if let Some(limits) = self.limits
+            && !self.chunks.contains_key(&csid)
+            && self.chunks.len() >= limits.max_chunk_streams
+        {
+            return Err(format!("More than {} RTMP chunk streams at once.", limits.max_chunk_streams));
+        }
         // The whole chunk is here: only now is any state changed.
         let start = self.pos + at;
         self.pos = start + take;
@@ -1076,7 +1109,7 @@ impl ChunkReader {
         state.buf.extend_from_slice(&self.buf[start..start + take]);
         if state.buf.len() >= state.msg_len as usize {
             let payload = std::mem::take(&mut state.buf);
-            return Ok(Some(Some(RtmpMessage { msg_type_id: state.msg_type_id, payload })));
+            return Ok(Some(Some(RtmpMessage { msg_type_id: state.msg_type_id, timestamp: state.timestamp, msg_stream_id: state.msg_stream_id, payload })));
         }
         Ok(Some(None))
     }
@@ -1409,7 +1442,7 @@ impl RtmpSession {
     }
 }
 
-fn write_basic_header(out: &mut Vec<u8>, fmt: u8, csid: u32) {
+pub(crate) fn write_basic_header(out: &mut Vec<u8>, fmt: u8, csid: u32) {
     if csid < 64 {
         out.push((fmt << 6) | (csid as u8));
     } else if csid < 320 {
@@ -2263,14 +2296,14 @@ mod tests {
 
     #[test]
     fn live_status_codes_are_told_apart() {
-        let msg = |vals: Vec<Amf0Value>| RtmpMessage { msg_type_id: MSG_CMD_AMF0, payload: amf0_encode_command(&vals) };
+        let msg = |vals: Vec<Amf0Value>| RtmpMessage { msg_type_id: MSG_CMD_AMF0, timestamp: 0, msg_stream_id: 0, payload: amf0_encode_command(&vals) };
         assert!(matches!(classify_live_message(&msg(status("NetStream.Publish.BadName", "error"))), Some(StreamError::Fatal(_))));
         assert!(matches!(classify_live_message(&msg(status("NetConnection.Connect.Rejected", "error"))), Some(StreamError::Fatal(_))));
         assert!(matches!(classify_live_message(&msg(status("NetStream.Publish.Failed", "error"))), Some(StreamError::Network(_))));
         assert!(matches!(classify_live_message(&msg(status("NetStream.Unpublish.Success", "error"))), Some(StreamError::Network(_))));
         assert_eq!(classify_live_message(&msg(status("NetStream.Publish.Start", "status"))), None);
         assert_eq!(classify_live_message(&msg(status("NetStream.Data.Start", "status"))), None);
-        assert_eq!(classify_live_message(&RtmpMessage { msg_type_id: MSG_AUDIO, payload: vec![1, 2] }), None);
+        assert_eq!(classify_live_message(&RtmpMessage { msg_type_id: MSG_AUDIO, timestamp: 0, msg_stream_id: 0, payload: vec![1, 2] }), None);
     }
 
     #[test]

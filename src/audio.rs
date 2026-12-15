@@ -59,6 +59,8 @@ pub enum InputKind {
     Microphone,
     /// The audio of one process (and its children), by process id.
     Application(u32),
+    /// Phone Mirroring's sound, decoded from the phone's stream (`phone`): no device behind it.
+    Phone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +357,14 @@ impl Input {
             })
             .expect("spawn audio thread");
         Self { kind, device: device_id, shared, thread: Some(thread) }
+    }
+}
+
+impl Input {
+    /// An input fed from elsewhere with `InputShared::deliver` (Phone Mirroring's decoder), with
+    /// no capture thread of its own: it is the channel, its meter, filters and monitoring.
+    pub fn external(kind: InputKind, gain: f32, repaint: Option<eframe::egui::Context>) -> Self {
+        Self { kind, device: None, shared: Arc::new(InputShared::new(kind, gain, repaint)), thread: None }
     }
 }
 

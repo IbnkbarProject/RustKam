@@ -202,7 +202,7 @@ impl App {
     }
 
     /// The canvas the scene is drawn on: the session's, or the one it will have.
-    fn composition_canvas(&self) -> (u32, u32) {
+    pub(super) fn composition_canvas(&self) -> (u32, u32) {
         self.shown_session()
             .and_then(Session::canvas_size)
             .or(self.config.canvas.size())
@@ -217,6 +217,7 @@ impl App {
         if self.picking_region {
             return Composition::capture_only(canvas, None, false, None);
         }
+        let phone = self.phone.frame();
         let (config, ui) = (&self.config, &mut self.scene_ui);
         let scene = config.scene();
         ui.overlays.poll_files(&scene.items, Instant::now());
@@ -225,6 +226,7 @@ impl App {
         let (overlays, browsers) = (&mut ui.overlays, &ui.browsers);
         scene.composition(canvas, |item| match item.kind {
             LayerKind::Browser(_) => browsers.bitmap(item.id),
+            LayerKind::PhoneMirror(_) => phone.clone(),
             _ => overlays.bitmap(item, canvas.1),
         })
     }
@@ -410,7 +412,7 @@ impl App {
         self.restart_camera(ctx);
     }
 
-    fn add_item(&mut self, kind: LayerKind, transform: Transform) -> Option<u64> {
+    pub(super) fn add_item(&mut self, kind: LayerKind, transform: Transform) -> Option<u64> {
         let mut ids = IdSource::after(&self.config.scenes);
         let scene = self.config.scene_mut();
         if scene.items.len() >= MAX_ITEMS {
@@ -622,6 +624,11 @@ impl App {
                 TextSource::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             },
             LayerKind::Browser(b) => b.url.clone(),
+            LayerKind::PhoneMirror(_) => match self.phone.receiver.as_ref().map(|r| r.state().mirroring) {
+                None => tr!("Receptor detenido", "Receiver stopped").to_owned(),
+                Some(None) => tr!("Esperando al teléfono…", "Waiting for phone…").to_owned(),
+                Some(Some(m)) => m.size.map_or_else(|| m.peer.to_string(), |(w, h)| format!("{w}×{h}")),
+            },
         };
         if detail.is_empty() { kind.to_owned() } else { format!("{kind}  ·  {detail}") }
     }
@@ -722,6 +729,7 @@ impl App {
             #[cfg_attr(not(windows), allow(unused_mut))]
             let mut new_layer = None;
             let mut browser_layer = false;
+            let mut phone_layer = false;
             let add = tool_menu(ui, Tool::Plus, |ui| {
                 let mut chosen = None;
                 // The portal's dialog lets the user pick the screen or window.
@@ -773,6 +781,11 @@ impl App {
                 // Alerts and widgets (Saweria, Sociabuzz, StreamElements…): Properties opens to paste the link.
                 if ui.button(tr!("Fuente de navegador", "Browser Source")).clicked() {
                     browser_layer = true;
+                    ui.close();
+                }
+                // A phone over Wi-Fi or USB tethering, through RustKam's own RTMP receiver.
+                if ui.button(tr!("Duplicación del teléfono (Android y iOS)", "Phone Mirroring (Android & iOS)")).clicked() {
+                    phone_layer = true;
                     ui.close();
                 }
                 #[cfg(windows)]
@@ -838,6 +851,10 @@ impl App {
                 if let Some(id) = self.add_item(LayerKind::Browser(item), Transform::at(0.05, 0.05, w, h)) {
                     (self.scene_ui.selected, self.scene_ui.properties) = (Some(id), Some(id));
                 }
+            }
+            if phone_layer && self.add_phone_layer().is_some() {
+                self.start_phone();
+                self.open_phone_window();
             }
             let selected = self.scene_ui.selected.filter(|&id| self.config.scene().find(id).is_some());
             if tool_button(ui, Tool::Minus, selected.is_some()).on_hover_text(tr!("Quitar fuente", "Remove source")).clicked()
@@ -978,6 +995,7 @@ impl App {
         // The fonts a text layer can have: listed before the window borrows the app.
         let fonts = matches!(item.kind, LayerKind::Text(_)).then(|| self.font_choices(ctx));
         let mut browse_fonts = false;
+        let mut open_phone = false;
         egui::Window::new(format!("{} · {}", tr!("Propiedades", "Properties"), item.kind.label()))
             .id(egui::Id::unique("layer properties"))
             .open(&mut open)
@@ -1070,6 +1088,25 @@ impl App {
                                 }
                             }
                             LayerKind::Browser(b) => browser_fields(ui, b, browser_status.as_ref(), item.visible),
+                            LayerKind::PhoneMirror(p) => {
+                                ui.label(tr!("Ajuste", "Fit"));
+                                let label = |f: Fit| match f {
+                                    Fit::Contain => tr!("Ajustar", "Fit").to_owned(),
+                                    Fit::Stretch => tr!("Estirar", "Stretch").to_owned(),
+                                    Fit::Fill => tr!("Rellenar", "Fill").to_owned(),
+                                };
+                                combo(ui, "phone fit", &mut p.fit, &[Fit::Contain, Fit::Fill, Fit::Stretch], label, 160.0);
+                                ui.end_row();
+                                ui.label("");
+                                ui.checkbox(&mut p.follow_rotation, tr!("Girar con el teléfono", "Turn with the phone"))
+                                    .on_hover_text(tr!("Al pasar de vertical a horizontal, el cuadro toma la forma de la imagen.", "When the phone turns between portrait and landscape, the box takes the picture's shape."));
+                                ui.end_row();
+                                ui.label("");
+                                if ui.button(tr!("Duplicación del teléfono (Android y iOS)…", "Phone Mirroring (Android & iOS)…")).clicked() {
+                                    open_phone = true;
+                                }
+                                ui.end_row();
+                            }
                         }
                         if !item.locked {
                             ui.label(tr!("Transformar", "Transform"));
@@ -1102,6 +1139,9 @@ impl App {
         }
         if pick_region {
             self.picking_region = true;
+        }
+        if open_phone {
+            self.open_phone_window();
         }
         if browse_fonts {
             self.open_font_browser(id);

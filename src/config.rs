@@ -781,6 +781,66 @@ impl AppAudioConfig {
     }
 }
 
+/// The Phone Mirroring window's tabs: Easy (an RTMP app on the phone, no ADB), and the modes
+/// that come with the next release, Android Pro (scrcpy) and iOS AirPlay & USB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhoneTab {
+    #[default]
+    Easy,
+    AndroidPro,
+    IosAirPlay,
+}
+
+/// Phone Mirroring: the built-in RTMP receiver's port and stream key, the network shown in the
+/// QR code, and the Phone Audio channel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneConfig {
+    /// The tab the window opens on.
+    pub tab: PhoneTab,
+    /// The TCP port the receiver listens on (1935, RTMP's own, unless taken).
+    pub port: u16,
+    /// What the phone app's Stream Key must be: only that phone is taken.
+    pub stream_key: String,
+    /// The network adapter (by name) whose address the QR code and URLs show; `None` picks the
+    /// likeliest (USB tethering, then Wi-Fi, then Ethernet).
+    pub interface: Option<String>,
+    /// Add a Phone Mirroring layer to the active scene when the receiver starts without one.
+    pub auto_add: bool,
+    /// Phone Audio's volume, mute, filters, monitoring and tracks.
+    pub volume: f32,
+    pub muted: bool,
+    #[serde(flatten)]
+    pub channel: ChannelSettings,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        Self {
+            tab: PhoneTab::Easy,
+            port: crate::rtmp_ingest::DEFAULT_PORT,
+            stream_key: crate::phone::DEFAULT_KEY.to_owned(),
+            interface: None,
+            auto_add: true,
+            volume: 1.0,
+            muted: false,
+            channel: ChannelSettings::default(),
+        }
+    }
+}
+
+impl PhoneConfig {
+    fn within_range(&mut self) {
+        if self.port == 0 {
+            self.port = crate::rtmp_ingest::DEFAULT_PORT;
+        }
+        let key: String = self.stream_key.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(64).collect();
+        self.stream_key = if key.is_empty() { crate::phone::DEFAULT_KEY.to_owned() } else { key };
+        self.volume = if self.volume.is_finite() { self.volume.clamp(0.0, MAX_VOLUME) } else { 1.0 };
+        self.channel = self.channel.clamped();
+    }
+}
+
 /// The size a recording is made after it is saved: its long side's and short side's pixels,
 /// the long side across for a landscape video and down for a vertical one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -932,6 +992,8 @@ pub struct Config {
     pub mic_channel: ChannelSettings,
     /// Applications captured on their own, each its own mixer channel (at most `MAX_APP_AUDIO`).
     pub app_audios: Vec<AppAudioConfig>,
+    /// Phone Mirroring's receiver and its Phone Audio channel.
+    pub phone: PhoneConfig,
     /// The one application of settings from before several could be captured: read, moved into
     /// `app_audios` (`migrate_app_audio`) and not written again.
     #[serde(skip_serializing)]
@@ -1044,6 +1106,7 @@ impl Default for Config {
             system_channel: ChannelSettings::default(),
             mic_channel: ChannelSettings::default(),
             app_audios: Vec::new(),
+            phone: PhoneConfig::default(),
             app_audio: None,
             app_volume: 1.0,
             app_muted: false,
@@ -1322,6 +1385,7 @@ impl Config {
         let untouched = std::iter::once(&self.system_channel)
             .chain(std::iter::once(&self.mic_channel))
             .chain(self.app_audios.iter().map(|a| &a.channel))
+            .chain(std::iter::once(&self.phone.channel))
             .all(|c| c.tracks == TrackMask::default());
         if !untouched {
             return;
@@ -1331,6 +1395,7 @@ impl Config {
         for app in &mut self.app_audios {
             app.channel.tracks = TrackMask(TrackMask::APPLICATIONS);
         }
+        self.phone.channel.tracks = TrackMask(TrackMask::APPLICATIONS);
     }
 
     /// Whether some enabled channel is heard on the monitor.
@@ -1338,6 +1403,7 @@ impl Config {
         (self.system_audio && self.system_channel.monitor != MonitorMode::Off)
             || (self.mic && self.mic_channel.monitor != MonitorMode::Off)
             || self.app_audios.iter().any(|a| a.channel.monitor != MonitorMode::Off)
+            || self.phone.channel.monitor != MonitorMode::Off
     }
 
     /// Settings from before scenes: the source, its region and the webcam become the one scene.
@@ -1406,6 +1472,7 @@ impl Config {
             app.volume = if app.volume.is_finite() { app.volume.clamp(0.0, MAX_VOLUME) } else { 1.0 };
             app.channel = app.channel.clamped();
         }
+        self.phone.within_range();
         if !self.output_dir.is_absolute() {
             self.output_dir = Self::default().output_dir;
         }
@@ -1960,6 +2027,28 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
         assert_eq!(c.fps, 30);
         assert_eq!(c.quality, Quality::Medium);
+    }
+
+    /// Settings from before Phone Mirroring load with its defaults; its own settings come back
+    /// as saved, and hand edits are brought within limits.
+    #[test]
+    fn phone_mirroring_settings_load_old_saved_and_hand_edited() {
+        let old = Config::parse(r#"{"fps": 60, "mic": false, "app_audios": []}"#).unwrap().within_range();
+        assert_eq!(old.phone, PhoneConfig::default());
+        assert_eq!((old.fps, old.mic), (60, false), "the rest is kept");
+        assert_eq!((old.phone.port, old.phone.stream_key.as_str(), old.phone.auto_add), (1935, "mirror", true));
+
+        let phone = PhoneConfig { tab: PhoneTab::AndroidPro, port: 1940, stream_key: "k3yZ_-".into(), interface: Some("Wi-Fi".into()), auto_add: false, volume: 0.5, muted: true, ..PhoneConfig::default() };
+        let mut c = Config { phone, ..Config::default() };
+        c.phone.channel.monitor = MonitorMode::MonitorAndOutput;
+        let back = Config::parse(&serde_json::to_string(&c).unwrap()).unwrap().within_range();
+        assert_eq!(back.phone, c.phone);
+        assert!(back.monitoring(), "Phone Audio monitored");
+
+        let edited = Config::parse(r#"{"phone": {"port": 0, "stream_key": "my key/1", "volume": 9.0}}"#).unwrap().within_range();
+        assert_eq!((edited.phone.port, edited.phone.stream_key.as_str(), edited.phone.volume), (1935, "mykey1", MAX_VOLUME));
+        let empty = Config::parse(r#"{"phone": {"stream_key": "///"}}"#).unwrap().within_range();
+        assert_eq!(empty.phone.stream_key, "mirror");
     }
 
     #[test]

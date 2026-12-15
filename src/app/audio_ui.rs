@@ -13,6 +13,8 @@ pub(super) enum ChannelId {
     Mic,
     /// An application captured on its own, by executable.
     App(String),
+    /// Phone Mirroring's sound, while its receiver runs.
+    Phone,
 }
 
 /// One channel's meter: its ballistics and peak hold, per side.
@@ -108,6 +110,7 @@ impl App {
             ChannelId::Desktop => self.system.as_ref(),
             ChannelId::Mic => self.mic.as_ref(),
             ChannelId::App(exe) => self.app_inputs.iter().find(|(e, _)| e.eq_ignore_ascii_case(exe)).map(|(_, i)| i),
+            ChannelId::Phone => self.phone_input(),
         }
     }
 
@@ -116,6 +119,7 @@ impl App {
             ChannelId::Desktop => Some(self.config.system_channel),
             ChannelId::Mic => Some(self.config.mic_channel),
             ChannelId::App(exe) => self.config.app_audios.iter().find(|a| a.exe.eq_ignore_ascii_case(exe)).map(|a| a.channel),
+            ChannelId::Phone => Some(self.config.phone.channel),
         }
     }
 
@@ -128,6 +132,7 @@ impl App {
                     app.channel = settings;
                 }
             }
+            ChannelId::Phone => self.config.phone.channel = settings,
         }
         self.audio_upkeep();
     }
@@ -137,6 +142,7 @@ impl App {
             ChannelId::Desktop => tr!("Audio del escritorio", "Desktop Audio").to_owned(),
             ChannelId::Mic => "Mic/Aux".to_owned(),
             ChannelId::App(exe) => exe.clone(),
+            ChannelId::Phone => tr!("Audio del teléfono", "Phone Audio").to_owned(),
         }
     }
 
@@ -182,6 +188,7 @@ impl App {
             let app = self.config.app_audios.iter().find(|a| a.exe.eq_ignore_ascii_case(exe))?;
             Some((Some(input.shared.clone()), app.channel))
         }))
+        .chain(std::iter::once((self.phone_input().map(|i| i.shared.clone()), self.config.phone.channel)))
         .collect();
         for (input, settings) in pairs {
             if let Some(input) = input
@@ -207,6 +214,7 @@ impl App {
             .into_iter()
             .flatten()
             .chain(self.app_inputs.iter().map(|(_, i)| i))
+            .chain(self.phone_input())
             .filter(|i| i.shared.settings().monitor.monitored())
             .map(|i| i.shared.clone())
             .collect();
@@ -284,6 +292,20 @@ impl App {
                 muted: app.muted,
                 settings: app.channel,
                 id,
+            });
+        }
+        if let Some(input) = self.phone_input() {
+            rows.push(Row {
+                id: ChannelId::Phone,
+                label: self.channel_label(&ChannelId::Phone),
+                enabled: true,
+                not_running: false,
+                device: None,
+                devices: Vec::new(),
+                input: Some(input.shared.clone()),
+                volume: c.phone.volume,
+                muted: c.phone.muted,
+                settings: c.phone.channel,
             });
         }
         rows
@@ -450,7 +472,7 @@ impl App {
                     self.config.mic_device = device;
                     self.restart_input(InputKind::Microphone);
                 }
-                ChannelId::App(_) => {}
+                ChannelId::App(_) | ChannelId::Phone => {}
             }
         }
         if open_filters.is_some() {
@@ -507,6 +529,7 @@ impl App {
                     (app.volume, app.muted) = (volume, muted);
                 }
             }
+            ChannelId::Phone => (c.phone.volume, c.phone.muted) = (volume, muted),
         }
     }
 
