@@ -218,17 +218,30 @@ impl App {
             return Composition::capture_only(canvas, None, false, None);
         }
         let phone = self.phone.frame();
+        let bars = self.phone.bars();
         let (config, ui) = (&self.config, &mut self.scene_ui);
         let scene = config.scene();
         ui.overlays.poll_files(&scene.items, Instant::now());
         let all: HashSet<u64> = config.scenes.iter().flat_map(|s| &s.items).map(|i| i.id).collect();
         ui.overlays.retain(&all);
         let (overlays, browsers) = (&mut ui.overlays, &ui.browsers);
-        scene.composition(canvas, |item| match item.kind {
+        let mut composition = scene.composition(canvas, |item| match item.kind {
             LayerKind::Browser(_) => browsers.bitmap(item.id),
             LayerKind::PhoneMirror(_) => phone.clone(),
             _ => overlays.bitmap(item, canvas.1),
-        })
+        });
+        // A phone layer cutting black bars: the bars first, then the crop set by hand within
+        // what is left.
+        if let Some(bars) = bars {
+            for layer in &mut composition.layers {
+                if let Some(LayerKind::PhoneMirror(p)) = scene.find(layer.item).map(|i| &i.kind)
+                    && p.auto_crop_black_bars
+                {
+                    layer.crop = bars.then(layer.crop);
+                }
+            }
+        }
+        composition
     }
 
     /// Runs a browser for each browser layer that is shown (and for those set to keep running
@@ -387,7 +400,7 @@ impl App {
     }
 
     /// Makes `device` the scene's webcam, adding one on top if it has none.
-    fn set_scene_camera(&mut self, ctx: &egui::Context, device: CameraDevice) {
+    pub(super) fn set_scene_camera(&mut self, ctx: &egui::Context, device: CameraDevice) {
         // Another camera goes where the last one was.
         let place = self.config.camera.as_ref().map_or_else(Place::default, |c| c.place);
         let camera = CameraConfig { device: device.id, name: device.name, place };
@@ -1100,6 +1113,9 @@ impl App {
                                 ui.label("");
                                 ui.checkbox(&mut p.follow_rotation, tr!("Girar con el teléfono", "Turn with the phone"))
                                     .on_hover_text(tr!("Al pasar de vertical a horizontal, el cuadro toma la forma de la imagen.", "When the phone turns between portrait and landscape, the box takes the picture's shape."));
+                                ui.end_row();
+                                ui.label("");
+                                ui.checkbox(&mut p.auto_crop_black_bars, tr!("Recortar las barras negras automáticamente", "Auto-crop black bars")).on_hover_text(super::phone_ui::bars_hint());
                                 ui.end_row();
                                 ui.label("");
                                 if ui.button(tr!("Duplicación del teléfono (Android y iOS)…", "Phone Mirroring (Android & iOS)…")).clicked() {

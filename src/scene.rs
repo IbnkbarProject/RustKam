@@ -133,7 +133,7 @@ impl Crop {
     }
 
     /// Both crops together: `inner` is a share of what `self` leaves.
-    fn then(self, inner: Self) -> Self {
+    pub fn then(self, inner: Self) -> Self {
         let (w, h) = (1.0 - self.left - self.right, 1.0 - self.top - self.bottom);
         Self {
             left: self.left + inner.left * w,
@@ -207,11 +207,15 @@ pub struct PhoneMirrorItem {
     /// When the phone turns (portrait to landscape and back) the box turns with it, keeping its
     /// centre and its long side (`refit_for_picture`).
     pub follow_rotation: bool,
+    /// The black bars a phone app puts around a screen of another shape (a 20:9 phone in a 16:9
+    /// picture) are cut off as they are found (`phone::BarTracker`), before the crop set by hand.
+    #[serde(default = "yes")]
+    pub auto_crop_black_bars: bool,
 }
 
 impl Default for PhoneMirrorItem {
     fn default() -> Self {
-        Self { fit: Fit::Contain, follow_rotation: true }
+        Self { fit: Fit::Contain, follow_rotation: true, auto_crop_black_bars: true }
     }
 }
 
@@ -1314,8 +1318,8 @@ mod tests {
         // A phone layer, as saved, and with its options left out.
         let item = r#"{"id":4,"name":"Phone","visible":true,"locked":false,"transform":{"x":0.6,"w":0.3},"kind":{"PhoneMirror":{}}}"#;
         let item: SceneItem = serde_json::from_str(item).unwrap();
-        assert_eq!(item.kind, LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Contain, follow_rotation: true }));
-        let phone = LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Fill, follow_rotation: false });
+        assert_eq!(item.kind, LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Contain, follow_rotation: true, auto_crop_black_bars: true }), "a Stage 1 layer cuts black bars");
+        let phone = LayerKind::PhoneMirror(PhoneMirrorItem { fit: Fit::Fill, follow_rotation: false, auto_crop_black_bars: false });
         let back: LayerKind = serde_json::from_str(&serde_json::to_string(&phone).unwrap()).unwrap();
         assert_eq!(back, phone);
         // In a whole scene item, as settings.json holds it.

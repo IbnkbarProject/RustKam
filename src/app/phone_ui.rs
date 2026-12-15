@@ -1,7 +1,8 @@
 //! The Phone Mirroring window: Easy mode (an RTMP app on the phone streams to RustKam's own
-//! receiver over Wi-Fi or USB tethering, no ADB, Android and iPhone alike), and the tabs of the
-//! modes that come next (Android Pro with scrcpy, iOS AirPlay & USB). Also what keeps the scene's
-//! Phone Mirroring layers and the Phone Audio channel in step with the receiver.
+//! receiver over Wi-Fi or USB tethering, no ADB, Android and iPhone alike), and the Android Pro
+//! (scrcpy) and iOS (AirPlay, capture card) tabs of `phone_pro_ui`. Also what keeps the scene's
+//! Phone Mirroring layers (their shape, their black bars cut) and the Phone Audio channel in step
+//! with the receiver.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -27,8 +28,10 @@ pub(super) struct PhoneUi {
     interfaces: Vec<LocalInterface>,
     /// The QR code shown, and the text it says.
     qr: Option<(String, TextureHandle, usize)>,
-    /// Whether each Phone Mirroring layer last saw a portrait picture.
-    portrait: HashMap<u64, bool>,
+    /// The size of the picture each Phone Mirroring layer last showed (black bars cut).
+    shapes: HashMap<u64, (u32, u32)>,
+    /// The Android Pro and iOS tabs.
+    pub pro: super::phone_pro_ui::ProUi,
 }
 
 impl PhoneUi {
@@ -36,6 +39,21 @@ impl PhoneUi {
     pub fn frame(&self) -> Option<Arc<Bitmap>> {
         self.receiver.as_ref().and_then(PhoneMirrorReceiver::frame)
     }
+
+    /// The share of the phone's picture its black bars take, for the layers that cut them.
+    pub fn bars(&self) -> Option<crate::scene::Crop> {
+        let (frame, bars) = self.receiver.as_ref()?.frame_and_bars()?;
+        bars_share(frame.width, frame.height, bars?)
+    }
+}
+
+/// A crop in pixels of a `width` × `height` picture as shares of it; `None` if it does not fit.
+fn bars_share(width: u32, height: u32, c: phone::Crop) -> Option<crate::scene::Crop> {
+    if width == 0 || height == 0 || c.width == 0 || c.height == 0 || c.x + c.width > width || c.y + c.height > height {
+        return None;
+    }
+    let (w, h) = (width as f32, height as f32);
+    Some(crate::scene::Crop { left: c.x as f32 / w, top: c.y as f32 / h, right: (width - c.x - c.width) as f32 / w, bottom: (height - c.y - c.height) as f32 / h })
 }
 
 /// A QR code as an image: a dark module a black pixel, with the 4-module white quiet zone.
@@ -118,7 +136,8 @@ impl App {
     /// Adds a Phone Mirroring layer to the scene shown, in a portrait phone's box.
     pub(super) fn add_phone_layer(&mut self) -> Option<u64> {
         let rect = crate::scene::phone_box(self.composition_canvas(), (1080, 1920));
-        self.add_item(LayerKind::PhoneMirror(PhoneMirrorItem::default()), rect)
+        let item = PhoneMirrorItem { auto_crop_black_bars: self.config.phone.auto_crop_black_bars, ..PhoneMirrorItem::default() };
+        self.add_item(LayerKind::PhoneMirror(item), rect)
     }
 
     /// Starts the receiver on the port and key set, and the Phone Audio channel with it.
@@ -155,21 +174,41 @@ impl App {
         self.phone.receiver = None;
         self.phone.audio = None;
         self.phone.late_audio = false;
-        self.phone.portrait.clear();
+        self.phone.shapes.clear();
         self.refresh_monitor();
     }
 
-    /// Every frame: a Phone Mirroring layer whose phone turned turns with it.
+    /// Every frame: a Phone Mirroring layer whose phone turned turns with it, and one cutting
+    /// black bars takes the shape of what is left once they are found.
     pub(super) fn phone_upkeep(&mut self) {
         let Some(frame) = self.phone.frame() else { return };
-        let portrait = frame.height >= frame.width;
+        let bars = self.phone.receiver.as_ref().and_then(PhoneMirrorReceiver::frame_and_bars).and_then(|(f, b)| b.filter(|_| (f.width, f.height) == (frame.width, frame.height)));
         let canvas = self.composition_canvas();
-        let size = (frame.width, frame.height);
         for item in self.config.scenes.iter_mut().flat_map(|s| &mut s.items) {
             let LayerKind::PhoneMirror(p) = &item.kind else { continue };
-            let turned = self.phone.portrait.insert(item.id, portrait) == Some(!portrait);
-            if turned && p.follow_rotation && !item.locked {
+            let size = match bars {
+                Some(c) if p.auto_crop_black_bars => (c.width, c.height),
+                _ => (frame.width, frame.height),
+            };
+            let Some(before) = self.phone.shapes.insert(item.id, size) else { continue };
+            if before == size || !p.follow_rotation || item.locked {
+                continue;
+            }
+            let turned = (before.1 >= before.0) != (size.1 >= size.0);
+            let aspect = |s: (u32, u32)| s.0.max(1) as f32 / s.1.max(1) as f32;
+            let reshaped = p.auto_crop_black_bars && (aspect(size) / aspect(before) - 1.0).abs() > 0.03;
+            if turned || reshaped {
                 item.transform = crate::scene::refit_for_picture(item.transform, canvas, size);
+            }
+        }
+    }
+
+    /// Black bars cut (or not) in every Phone Mirroring layer, and in those added next.
+    fn set_auto_crop(&mut self, on: bool) {
+        self.config.phone.auto_crop_black_bars = on;
+        for item in self.config.scenes.iter_mut().flat_map(|s| &mut s.items) {
+            if let LayerKind::PhoneMirror(p) = &mut item.kind {
+                p.auto_crop_black_bars = on;
             }
         }
     }
@@ -202,12 +241,13 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .default_width(560.0)
+            .max_width(640.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let tabs = [
                         (PhoneTab::Easy, tr!("Fácil (sin ADB · Android y iOS)", "Easy (No ADB · Android & iOS)")),
-                        (PhoneTab::AndroidPro, "Android Pro (scrcpy)"),
-                        (PhoneTab::IosAirPlay, "iOS AirPlay & USB"),
+                        (PhoneTab::AndroidPro, "Android Pro (scrcpy · USB & Wi-Fi)"),
+                        (PhoneTab::IosAirPlay, tr!("iOS (AirPlay y capturadora USB)", "iOS (AirPlay & USB Capture)")),
                     ];
                     for (tab, label) in tabs {
                         if ui.selectable_label(self.config.phone.tab == tab, label).clicked() {
@@ -216,20 +256,11 @@ impl App {
                     }
                 });
                 ui.separator();
-                match self.config.phone.tab {
+                egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.8).auto_shrink([false, true]).show(ui, |ui| match self.config.phone.tab {
                     PhoneTab::Easy => self.easy_tab(ui),
-                    PhoneTab::AndroidPro => coming_tab(
-                        ui,
-                        tr!(
-                            "Duplicación por cable USB con scrcpy: baja latencia y el audio del teléfono, con la depuración USB activada.",
-                            "Mirroring over a USB cable with scrcpy: low latency and the phone's audio, with USB debugging on."
-                        ),
-                    ),
-                    PhoneTab::IosAirPlay => coming_tab(
-                        ui,
-                        tr!("AirPlay en la misma Wi-Fi y cable USB, para iPhone y iPad.", "AirPlay on the same Wi-Fi and a USB cable, for iPhone and iPad."),
-                    ),
-                }
+                    PhoneTab::AndroidPro => self.android_tab(ui),
+                    PhoneTab::IosAirPlay => self.ios_tab(ui),
+                });
             });
         if !open {
             self.phone.open = false;
@@ -364,6 +395,10 @@ impl App {
                 });
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.config.phone.auto_add, tr!("Añadir a la escena activa automáticamente", "Add to active Scene automatically"));
+                let mut crop = self.config.phone.auto_crop_black_bars;
+                if ui.checkbox(&mut crop, tr!("Recortar las barras negras automáticamente", "Auto-crop black bars")).on_hover_text(bars_hint()).changed() {
+                    self.set_auto_crop(crop);
+                }
             });
         });
         ui.add_space(8.0);
@@ -399,21 +434,12 @@ impl App {
     }
 }
 
-/// A mode that arrives in the next stage: what it will do, and Easy mode meanwhile.
-fn coming_tab(ui: &mut egui::Ui, what: &str) {
-    ui.add_space(6.0);
-    ui.add(egui::Label::new(RichText::new(what).color(TEXT)).wrap());
-    ui.add_space(6.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(tr!(
-                "Este modo llega en la segunda fase de Phone Mirroring. Mientras tanto, el modo Fácil funciona con Android y iPhone.",
-                "This mode arrives in the second stage of Phone Mirroring. Meanwhile, Easy mode works with Android and iPhone."
-            ))
-            .color(TEXT_SECONDARY),
-        )
-        .wrap(),
-    );
+/// What the black bars option does.
+pub(super) fn bars_hint() -> &'static str {
+    tr!(
+        "Quita los bordes negros que la app del teléfono añade cuando su pantalla no es 16:9. Los recortes hechos a mano se mantienen.",
+        "Removes the black borders the phone app adds when its screen is not 16:9. A crop set by hand is kept."
+    )
 }
 
 #[cfg(test)]

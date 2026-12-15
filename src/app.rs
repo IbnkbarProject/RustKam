@@ -8,6 +8,7 @@
 mod audio_ui;
 mod font_ui;
 mod output_ui;
+mod phone_pro_ui;
 mod phone_ui;
 mod profile_ui;
 mod scene_ui;
@@ -3691,6 +3692,7 @@ fn settings_page(
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.phone_upkeep();
+        self.phone_pro_upkeep(ctx);
         self.poll(ctx);
         self.audio_upkeep();
         self.save_changed_settings();

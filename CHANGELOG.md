@@ -6,6 +6,67 @@ All notable changes to RustKam are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+**Phone Mirroring** for Android and iPhone, in three modes, from View › Phone Mirroring (Android
+& iOS)… or Sources › + › Phone Mirroring. No phone program is bundled: RustKam stays one ~10 MB
+MIT executable.
+
+### Added
+
+- **Easy mode (no ADB · Android & iOS)**: a built-in RTMP receiver (port 1935, a stream key) for
+  Larix Broadcaster, PRISM Live Studio or Moblin over Wi-Fi or USB tethering / Personal Hotspot
+  over USB, with a QR code of the full URL, the computer's addresses (USB tethering first), and
+  Copy buttons. H.264 and AAC are decoded with Windows' own Media Foundation decoders. The phone
+  is a **Phone Mirroring** scene layer (Fit, turns with the phone) and its sound the **Phone
+  Audio** mixer channel (volume, mute, meter, filters, monitoring, tracks).
+- **Auto-crop black bars** (on by default, in the Easy tab and in the layer's Properties): the
+  bars a phone app puts around a 20:9 / 19.5:9 screen in its 16:9 picture (pillarbox or
+  letterbox) are found and cut, and the layer takes the shape of what is left. A narrower crop is
+  taken only once it has held for about a second with even bars on both sides, so a dark game
+  scene never zooms in; a wider picture (the phone left a dark screen, or turned) is shown at
+  once. A crop set by hand is applied within what is left.
+- **Android Pro (scrcpy · USB & Wi-Fi)**:
+  - scrcpy and its adb are found in a path chosen by hand, `%APPDATA%\rustkam\tools\scrcpy`,
+    `PATH`, WinGet or Scoop, or downloaded in one click from Genymobile/scrcpy's latest GitHub
+    release: only `https://github.com/Genymobile/scrcpy/releases/download/` links are taken, the
+    zip's SHA-256 is checked against the release's `SHA256SUMS.txt` (and GitHub's digest), every
+    name in it is checked before it is unpacked (no Zip Slip) with Windows' `tar.exe` into a
+    folder of its own, then moved into place. Progress shows Checking / Downloading / Verifying /
+    Extracting.
+  - A 3-step guide to turning on USB debugging; the phones adb sees (USB or Wi-Fi, Ready /
+    Unauthorized / Offline, model), listed again every few seconds.
+  - Wireless: **Switch USB › Wi-Fi** in one click (the phone's Wi-Fi address, `adb tcpip 5555`,
+    `adb connect`; the cable can then be unplugged), **Android 11+ Wireless debugging pairing**
+    (address and 6-digit code, no cable), and **Connect / Disconnect** to `IP:Port`, remembering
+    the last address.
+  - scrcpy settings: max size (original, 720, 1080, 1440), max FPS (30, 60, 120), bitrate, phone
+    audio, mirror only (no control), borderless window, and with control: screen off, stay awake,
+    show touches.
+  - The mirror's window joins the active scene and `scrcpy.exe`'s sound the mixer once it opens
+    (both on by default). A phone that cannot mirror its sound (Android 10 or older, or locked on
+    Android 11) mirrors the picture with a clear notice; an unauthorized or missing phone is told
+    as such.
+- **iOS (AirPlay & USB Capture)**:
+  - The iPhone's own Screen Mirroring, no app on it, through UxPlay: `uxplay.exe` or
+    uxplay-windows (`winget install leapbtw.uxplay`) is found where it is installed, or a link to
+    its releases, the winget command to copy and a Browse button are offered. Receiver name
+    (default "RustKam"), resolution and `-nohold` are passed on UxPlay's command line, or written
+    to uxplay-windows' `arguments.txt` (the user's own kept once as a backup). Its video window
+    joins the active scene each time an iPhone starts mirroring, and its sound the mixer.
+  - Over a cable: USB-C / Lightning to HDMI capture cards are listed with a one-click Add to
+    Scene, and Easy mode with Personal Hotspot over USB is suggested where no capture card is at
+    hand (Apple keeps QuickTime's USB mirroring to macOS).
+- Every new text is translated into all 12 languages.
+
+### Security
+
+- scrcpy, adb and UxPlay run as separate processes, never bundled: without `__COMPAT_LAYER` in
+  their environment and without a console window; adb's commands always with a 10 s limit, on a
+  background thread. scrcpy and UxPlay run inside a Windows job object
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, watched with `QueryInformationJobObject`) so they and
+  everything they start end when mirroring stops or RustKam closes or crashes.
+
 ## [1.0.1] - 2026-12-15
 
 Hotfix for [issue #1](https://github.com/IbnkbarProject/RustKam/issues/1).
@@ -81,6 +142,7 @@ First standalone release of **RustKam**, built on the MIT-licensed
   (`github.com/IbnkbarProject/RustKam`). An upstream Obs Lite release is never offered or
   installed.
 
-[Unreleased]: https://github.com/IbnkbarProject/RustKam/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/IbnkbarProject/RustKam/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IbnkbarProject/RustKam/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/IbnkbarProject/RustKam/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/IbnkbarProject/RustKam/releases/tag/v1.0.0

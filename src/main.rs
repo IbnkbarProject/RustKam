@@ -14,6 +14,7 @@ mod media;
 mod mp4;
 mod overlay;
 mod phone;
+mod phone_tools;
 mod profiles;
 pub mod rtmp;
 mod qr;
