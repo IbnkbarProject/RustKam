@@ -974,6 +974,9 @@ mod win {
     ) -> Result<u16, LaunchError> {
         let mut command = Command::new(edge);
         command
+            // Start Menu / Explorer sets `__COMPAT_LAYER` (e.g. `DetectorsAppHealth`), which makes
+            // Edge relaunch a child and exit the first process before `DevToolsActivePort` appears.
+            .env_remove("__COMPAT_LAYER")
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("--remote-debugging-port=0")
             .arg("--no-first-run")

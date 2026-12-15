@@ -816,7 +816,7 @@ impl App {
             }
             match new_layer {
                 Some(true) => {
-                    let file = rfd::FileDialog::new().add_filter(tr!("Imágenes PNG", "PNG images"), &["png"]).pick_file();
+                    let file = rfd::FileDialog::new().add_filter(tr!("Imágenes (PNG, JPG, WebP, BMP)", "Images (PNG, JPG, WebP, BMP)"), crate::overlay::IMAGE_EXTENSIONS).pick_file();
                     if let Some(path) = file
                         && let Some(id) = self.add_item(LayerKind::Image(ImageItem { path }), Transform::at(0.05, 0.05, 0.3, 0.3))
                     {
@@ -1057,7 +1057,7 @@ impl App {
                                     let name = i.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                                     ui.add(egui::Label::new(name).truncate()).on_hover_text(i.path.display().to_string());
                                     if ui.button(tr!("Examinar", "Browse")).clicked()
-                                        && let Some(path) = rfd::FileDialog::new().add_filter(tr!("Imágenes PNG", "PNG images"), &["png"]).pick_file()
+                                        && let Some(path) = rfd::FileDialog::new().add_filter(tr!("Imágenes (PNG, JPG, WebP, BMP)", "Images (PNG, JPG, WebP, BMP)"), crate::overlay::IMAGE_EXTENSIONS).pick_file()
                                     {
                                         i.path = path;
                                     }

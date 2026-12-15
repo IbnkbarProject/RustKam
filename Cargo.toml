@@ -1,6 +1,6 @@
 [package]
 name = "rustkam"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight native Rust screen recorder and livestream studio"
@@ -10,6 +10,8 @@ repository = "https://github.com/IbnkbarProject/RustKam"
 [dependencies]
 dirs = "7.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "glow", "default_fonts"] }
+# JPEG, WebP and BMP image layers (pure Rust: zune-jpeg, image-webp); PNG stays on `png`.
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "webp"] }
 nnnoiseless = { version = "0.5.2", default-features = false }
 png = "0.18.1"
 rfd = "0.18.0"

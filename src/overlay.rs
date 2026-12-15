@@ -1,10 +1,11 @@
-//! The pictures of image and text layers: PNG files read with the `png` crate (within limits, so a
-//! broken or huge file cannot take all the memory), texts drawn with GDI on Windows, and text
-//! files read again whenever they change. Each picture is made once and kept until what it shows
-//! changes; the compositor uploads it to the GPU once.
+//! The pictures of image and text layers: PNG files read with the `png` crate, JPEG, WebP and BMP
+//! with the `image` crate's decoders (all within limits, so a broken or huge file cannot take all
+//! the memory), texts drawn with GDI on Windows, and text files read again whenever they change.
+//! Each picture is made once and kept until what it shows changes; the compositor uploads it to
+//! the GPU once.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Seek};
+use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,23 +66,108 @@ impl std::fmt::Debug for Bitmap {
     }
 }
 
-/// Reads a PNG file (transparency kept).
+/// What the image layer's file dialog offers; any of these is read by its content, whatever it is
+/// called.
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+
+/// Reads a PNG, JPEG, WebP or BMP file (transparency kept), known by its first bytes rather than
+/// by its name: a JPEG called `.png`, or `.JPG`, is read all the same.
 pub fn load_image(path: &Path) -> Result<Bitmap, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    decode_png(std::io::BufReader::new(file))
+    decode_image(std::io::BufReader::new(file))
+}
+
+/// The formats an image layer reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    WebP,
+    Bmp,
+}
+
+/// The format of a picture from its first bytes (its "magic number").
+pub fn sniff_format(head: &[u8]) -> Option<ImageFormat> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat::Png)
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat::Jpeg)
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some(ImageFormat::WebP)
+    } else if head.starts_with(b"BM") {
+        Some(ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
+/// Whether a picture of this size may be decoded: asked before any pixel memory is taken.
+fn check_size(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(tr!("la imagen es demasiado grande ({}×{})", "the image is too large ({}×{})", width, height));
+    }
+    Ok(())
+}
+
+/// Decodes a PNG, JPEG, WebP or BMP into straight-alpha RGBA, known by its first bytes. Its size is
+/// checked from its header before any pixel memory is taken; a JPEG is turned as its EXIF
+/// orientation says.
+pub fn decode_image(mut reader: impl BufRead + Seek) -> Result<Bitmap, String> {
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
+    let mut head = [0u8; 16];
+    let mut read = 0;
+    while read < head.len() {
+        match reader.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let format = sniff_format(&head[..read]).ok_or_else(|| tr!("formato de imagen no admitido", "unsupported image format").to_owned())?;
+    let image_format = match format {
+        ImageFormat::Png => return decode_png(reader),
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::WebP => image::ImageFormat::WebP,
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+    };
+    decode_with_image_crate(reader, image_format)
+}
+
+/// JPEG, WebP and BMP, through the `image` crate's decoders, within the same limits as a PNG.
+fn decode_with_image_crate(reader: impl BufRead + Seek, format: image::ImageFormat) -> Result<Bitmap, String> {
+    use image::ImageDecoder;
+    let invalid = |e: image::ImageError| tr!("no es una imagen válida: {}", "not a valid image: {}", e);
+    // The size is checked below, with the same words as for a PNG; this caps what a decoder may
+    // take besides.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 << 20);
+    let mut reader = image::ImageReader::with_format(reader, format);
+    reader.limits(limits);
+    // Only the header is read here: the size is known, and checked, before the pixels.
+    let mut decoder = reader.into_decoder().map_err(invalid)?;
+    let (width, height) = decoder.dimensions();
+    check_size(width, height)?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder).map_err(invalid)?;
+    picture.apply_orientation(orientation);
+    // Grey, RGB, RGBA (and CMYK/YCbCr, which the JPEG decoder gives as RGB) all become RGBA.
+    let rgba = picture.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    check_size(width, height)?;
+    Ok(Bitmap::new(width, height, rgba.into_raw()))
 }
 
 /// Decodes a PNG into RGBA, whatever its colour type and depth. Its size is checked before any
 /// pixel memory is taken.
 pub fn decode_png(reader: impl BufRead + Seek) -> Result<Bitmap, String> {
-    let not_png = |e: png::DecodingError| tr!("no es una imagen PNG válida: {}", "not a valid PNG image: {}", e);
+    let not_png = |e: png::DecodingError| tr!("no es una imagen válida: {}", "not a valid image: {}", e);
     let mut decoder = png::Decoder::new_with_limits(reader, png::Limits { bytes: 512 << 20 });
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(not_png)?;
     let (width, height) = (reader.info().width, reader.info().height);
-    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err(tr!("la imagen es demasiado grande ({}×{})", "the image is too large ({}×{})", width, height));
-    }
+    check_size(width, height)?;
     let mut buf = vec![0; reader.output_buffer_size().ok_or_else(|| tr!("la imagen es demasiado grande ({}×{})", "the image is too large ({}×{})", width, height))?];
     let info = reader.next_frame(&mut buf).map_err(not_png)?;
     let data = &buf[..info.buffer_size()];
@@ -91,10 +177,10 @@ pub fn decode_png(reader: impl BufRead + Seek) -> Result<Bitmap, String> {
         png::ColorType::Rgb => data.as_chunks::<3>().0.iter().take(pixels).flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
         png::ColorType::GrayscaleAlpha => data.as_chunks::<2>().0.iter().take(pixels).flat_map(|&[l, a]| [l, l, l, a]).collect(),
         png::ColorType::Grayscale => data.iter().take(pixels).flat_map(|&l| [l, l, l, 255]).collect(),
-        png::ColorType::Indexed => return Err(tr!("formato de PNG no admitido", "unsupported PNG format").into()),
+        png::ColorType::Indexed => return Err(tr!("formato de imagen no admitido", "unsupported image format").into()),
     };
     if rgba.len() != pixels * 4 {
-        return Err(tr!("formato de PNG no admitido", "unsupported PNG format").into());
+        return Err(tr!("formato de imagen no admitido", "unsupported image format").into());
     }
     Ok(Bitmap::new(width, height, rgba))
 }
@@ -150,7 +236,6 @@ impl TextFile {
 /// The start of a text file: UTF-8 (with or without a BOM), or UTF-16 with its BOM, as Notepad
 /// saves them.
 pub fn read_text_file(path: &Path) -> Result<String, String> {
-    use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path).and_then(|f| f.take(MAX_TEXT_FILE).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
     Ok(decode_text(&bytes))
@@ -495,6 +580,141 @@ mod tests {
         huge[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
         let e = decode_png(std::io::Cursor::new(huge)).unwrap_err();
         assert!(e.contains("100000"), "{e}");
+    }
+
+    /// A picture in another format, made with the `image` crate's encoders.
+    fn encoded(format: image::ImageFormat, width: u32, height: u32, color: image::ExtendedColorType, data: &[u8], exif: Option<Vec<u8>>) -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        match format {
+            image::ImageFormat::Jpeg => {
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 100);
+                if let Some(exif) = exif {
+                    encoder.set_exif_metadata(exif).unwrap();
+                }
+                encoder.write_image(data, width, height, color).unwrap();
+            }
+            image::ImageFormat::WebP => image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(data, width, height, color).unwrap(),
+            image::ImageFormat::Bmp => image::codecs::bmp::BmpEncoder::new(&mut out).write_image(data, width, height, color).unwrap(),
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    /// 32×16: red on the left half, blue on the right.
+    fn red_and_blue() -> Vec<u8> {
+        (0..16).flat_map(|_| (0..32).flat_map(|x| if x < 16 { [255, 0, 0] } else { [0, 0, 255] })).collect()
+    }
+
+    fn near(actual: [u8; 4], expected: [u8; 4]) -> bool {
+        actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 12)
+    }
+
+    #[test]
+    fn a_jpeg_is_read_with_its_size_and_colours() {
+        let jpeg = encoded(image::ImageFormat::Jpeg, 32, 16, image::ExtendedColorType::Rgb8, &red_and_blue(), None);
+        assert_eq!(sniff_format(&jpeg), Some(ImageFormat::Jpeg));
+        let bitmap = decode_image(std::io::Cursor::new(&jpeg)).unwrap();
+        assert_eq!((bitmap.width, bitmap.height, bitmap.rgba.len()), (32, 16, 32 * 16 * 4));
+        assert!(near(bitmap.pixel(4, 8), [255, 0, 0, 255]), "{:?}", bitmap.pixel(4, 8));
+        assert!(near(bitmap.pixel(28, 8), [0, 0, 255, 255]), "{:?}", bitmap.pixel(28, 8));
+        // Grey becomes RGB with no transparency.
+        let grey = encoded(image::ImageFormat::Jpeg, 8, 8, image::ExtendedColorType::L8, &[128; 64], None);
+        let bitmap = decode_image(std::io::Cursor::new(grey)).unwrap();
+        assert!(near(bitmap.pixel(3, 3), [128, 128, 128, 255]), "{:?}", bitmap.pixel(3, 3));
+    }
+
+    #[test]
+    fn a_jpeg_is_turned_as_its_exif_orientation_says() {
+        // Little-endian TIFF with one entry: Orientation (0x0112) = 6, turned 90° clockwise.
+        let exif = vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+        let jpeg = encoded(image::ImageFormat::Jpeg, 32, 16, image::ExtendedColorType::Rgb8, &red_and_blue(), Some(exif));
+        let bitmap = decode_image(std::io::Cursor::new(jpeg)).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (16, 32), "upright");
+        assert!(near(bitmap.pixel(8, 4), [255, 0, 0, 255]), "the left side is now on top: {:?}", bitmap.pixel(8, 4));
+        assert!(near(bitmap.pixel(8, 28), [0, 0, 255, 255]), "{:?}", bitmap.pixel(8, 28));
+    }
+
+    #[test]
+    fn webp_and_bmp_are_read_with_their_transparency() {
+        let data = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 40];
+        let webp = encoded(image::ImageFormat::WebP, 2, 2, image::ExtendedColorType::Rgba8, &data, None);
+        assert_eq!(sniff_format(&webp), Some(ImageFormat::WebP));
+        let bitmap = decode_image(std::io::Cursor::new(webp)).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (2, 2));
+        assert_eq!(bitmap.pixel(1, 0), [0, 255, 0, 128]);
+        assert_eq!(bitmap.pixel(1, 1), [10, 20, 30, 40]);
+        let bmp = encoded(image::ImageFormat::Bmp, 2, 2, image::ExtendedColorType::Rgba8, &data, None);
+        assert_eq!(sniff_format(&bmp), Some(ImageFormat::Bmp));
+        let bitmap = decode_image(std::io::Cursor::new(bmp)).unwrap();
+        assert_eq!(bitmap.rgba, data);
+        let rgb = encoded(image::ImageFormat::Bmp, 1, 1, image::ExtendedColorType::Rgb8, &[1, 2, 3], None);
+        assert_eq!(decode_image(std::io::Cursor::new(rgb)).unwrap().rgba, [1, 2, 3, 255]);
+        // A PNG goes through the same door.
+        let png = png_bytes(1, 1, png::ColorType::Rgba, &[9, 8, 7, 6]);
+        assert_eq!(sniff_format(&png), Some(ImageFormat::Png));
+        assert_eq!(decode_image(std::io::Cursor::new(png)).unwrap().rgba, [9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn a_file_is_known_by_its_content_not_its_name() {
+        let dir = std::env::temp_dir().join(format!("rustkam-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jpeg = encoded(image::ImageFormat::Jpeg, 32, 16, image::ExtendedColorType::Rgb8, &red_and_blue(), None);
+        for name in ["photo.JPG", "photo.jpeg", "really-a-jpeg.png", "no-extension"] {
+            let path = dir.join(name);
+            std::fs::write(&path, &jpeg).unwrap();
+            let bitmap = load_image(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((bitmap.width, bitmap.height), (32, 16), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        for ext in ["png", "jpg", "jpeg", "webp", "bmp"] {
+            assert!(IMAGE_EXTENSIONS.contains(&ext), "{ext}");
+        }
+    }
+
+    #[test]
+    fn a_broken_or_unknown_picture_is_refused() {
+        let _lock = crate::i18n::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set(crate::i18n::Language::English);
+        let e = decode_image(std::io::Cursor::new(b"GIF89a not ours".to_vec())).unwrap_err();
+        assert_eq!(e, "unsupported image format");
+        assert!(decode_image(std::io::Cursor::new(Vec::new())).is_err(), "empty");
+        let e = decode_image(std::io::Cursor::new([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5].to_vec())).unwrap_err();
+        assert!(e.starts_with("not a valid image"), "{e}");
+        assert!(decode_image(std::io::Cursor::new(b"RIFF\0\0\0\0WEBPVP8 junk".to_vec())).is_err());
+        assert!(decode_image(std::io::Cursor::new(b"BMjunkjunkjunkjunk".to_vec())).is_err());
+        // Cut short: refused or, at worst, read as what is there; never a crash.
+        let jpeg = encoded(image::ImageFormat::Jpeg, 32, 16, image::ExtendedColorType::Rgb8, &red_and_blue(), None);
+        let _ = decode_image(std::io::Cursor::new(jpeg[..jpeg.len() / 2].to_vec()));
+        let webp = encoded(image::ImageFormat::WebP, 2, 2, image::ExtendedColorType::Rgba8, &[1; 16], None);
+        assert!(decode_image(std::io::Cursor::new(webp[..webp.len() - 4].to_vec())).is_err());
+    }
+
+    #[test]
+    fn a_huge_jpeg_or_bmp_is_refused_before_its_pixels_are_taken() {
+        let _lock = crate::i18n::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set(crate::i18n::Language::English);
+        // A JPEG whose frame header claims 60000 × 60000 (3.6 billion pixels).
+        let mut jpeg = encoded(image::ImageFormat::Jpeg, 8, 8, image::ExtendedColorType::Rgb8, &[50; 192], None);
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).expect("baseline frame header");
+        jpeg[sof + 5..sof + 7].copy_from_slice(&60_000u16.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&60_000u16.to_be_bytes());
+        let e = decode_image(std::io::Cursor::new(jpeg)).unwrap_err();
+        assert!(e.contains("60000"), "{e}");
+        // A BMP wider than 8192, and one within 8192 a side but with more pixels than 8K.
+        let bmp = encoded(image::ImageFormat::Bmp, 2, 2, image::ExtendedColorType::Rgba8, &[7; 16], None);
+        for (width, height) in [(9000i32, 10i32), (8000, 8000)] {
+            let mut huge = bmp.clone();
+            huge[18..22].copy_from_slice(&width.to_le_bytes());
+            huge[22..26].copy_from_slice(&height.to_le_bytes());
+            let e = decode_image(std::io::Cursor::new(huge)).unwrap_err();
+            assert!(e.contains(&format!("{width}×{height}")), "{e}");
+        }
+        assert!(check_size(MAX_IMAGE_SIDE, 4000).is_ok());
+        assert!(check_size(MAX_IMAGE_SIDE + 1, 1).is_err());
+        assert!(check_size(8000, 8000).is_err(), "more pixels than an 8K screen");
+        assert!(check_size(0, 10).is_err());
     }
 
     /// The CRC the PNG chunks carry, for the test's hand-made header.
