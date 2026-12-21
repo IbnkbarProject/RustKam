@@ -96,9 +96,6 @@ pub fn parse_rtmp_url(server_url: &str, stream_key: &str) -> Result<RtmpTarget, 
         Some((p, q)) => (p.trim_matches('/'), Some(q)),
         None => (raw_path.trim_matches('/'), None),
     };
-    if path_only.is_empty() {
-        return Err("Server URL is missing an application path (for example /live2 or /app).".into());
-    }
 
     let app = match query {
         Some(q) if !q.is_empty() => format!("{path_only}?{q}"),
@@ -1845,8 +1842,25 @@ mod tests {
         assert_eq!(custom.app, "live/sub?token=1");
         assert_eq!(custom.tc_url, "rtmp://127.0.0.1:19350/live/sub?token=1");
 
+        let empty_slash = parse_rtmp_url("rtmp://cn1.rtmp.meshcast.io/", "k").unwrap();
+        assert!(!empty_slash.tls);
+        assert_eq!(empty_slash.host, "cn1.rtmp.meshcast.io");
+        assert_eq!(empty_slash.port, 1935);
+        assert_eq!(empty_slash.app, "");
+        assert_eq!(empty_slash.tc_url, "rtmp://cn1.rtmp.meshcast.io/");
+
+        let empty_no_slash = parse_rtmp_url("rtmp://cn1.rtmp.meshcast.io", "k").unwrap();
+        assert_eq!(empty_no_slash.app, "");
+        assert_eq!(empty_no_slash.tc_url, "rtmp://cn1.rtmp.meshcast.io/");
+
+        let empty_with_query = parse_rtmp_url("rtmps://example.com/?token=1", "k").unwrap();
+        assert!(empty_with_query.tls);
+        assert_eq!(empty_with_query.port, 443);
+        assert_eq!(empty_with_query.app, "?token=1");
+        assert_eq!(empty_with_query.tc_url, "rtmps://example.com/?token=1");
+
         assert!(parse_rtmp_url("http://example.com/live", "k").is_err());
-        assert!(parse_rtmp_url("rtmp://example.com/", "k").is_err());
+        assert!(parse_rtmp_url("rtmp:///live", "k").is_err());
         assert!(parse_rtmp_url("rtmp://example.com/live", "   ").is_err());
     }
 

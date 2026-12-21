@@ -6,6 +6,10 @@ All notable changes to RustKam are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow custom RTMP server URLs with an empty application path (such as MeshCast).
+
 ## [1.1.0] - 2026-12-15
 
 **Phone Mirroring** for Android and iPhone, in three modes, from View › Phone Mirroring (Android
