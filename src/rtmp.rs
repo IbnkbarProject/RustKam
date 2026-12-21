@@ -91,7 +91,7 @@ pub fn parse_rtmp_url(server_url: &str, stream_key: &str) -> Result<RtmpTarget, 
 
     let (host, port, host_header) = parse_authority(authority, default_port)?;
 
-// Preserve query string if present on app, trimming stray slashes around path.
+    // Preserve query string if present on app, trimming stray slashes around path.
     let (path_only, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p.trim_matches('/'), Some(q)),
         None => (raw_path.trim_matches('/'), None),
